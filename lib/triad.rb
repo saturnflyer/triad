@@ -8,7 +8,12 @@ class Triad
 
   class ItemNotPresent < StandardError; end
 
-  # stored as {key => {descriptor: 'Descriptor', value: value}}
+  # Each record holds the index entries (arrays of keys) it was filed under so it
+  # can be removed from them even if its descriptor or value has since been mutated.
+  Record = Struct.new(:descriptor, :value, :descriptor_keys, :value_keys)
+  private_constant :Record
+
+  # storage is {key => Record}, the indexes are {descriptor or value => [keys]}
   def initialize
     @storage = Concurrent::Hash.new
     @descriptor_index = Concurrent::Hash.new
@@ -22,25 +27,26 @@ class Triad
     if arg.nil?
       storage.keys
     else
-      with_interest(arg).map { |key, _, _| key }
+      matching_keys(arg).dup
     end
   end
 
   # Return the descriptors for a given key or value
   def descriptors(arg = nil)
     if arg.nil?
-      storage.map { |_, data| data[:descriptor] }
+      storage.map { |_, record| record.descriptor }
     else
-      with_interest(arg).map { |_, descriptor, _| descriptor }
+      matching_keys(arg).map { |key| storage[key].descriptor }
     end
   end
 
   # Return the values for a given key or descriptor
   def values(arg = :__no_argument_given__)
-    if arg == :__no_argument_given__
-      value_index.keys
+    if :__no_argument_given__.equal?(arg)
+      # Hash copies String keys, so read the original objects from storage
+      value_index.values.map { |keys| storage[keys.first].value }
     else
-      with_interest(arg).map { |_, _, value| value }
+      matching_keys(arg).map { |key| storage[key].value }
     end
   end
 
@@ -62,66 +68,55 @@ class Triad
   # Alter the descriptor and value in-place for the given key
   def update(key, descriptor, value)
     raise InvalidAddition.new("the provided descriptor cannot be nil") if descriptor.nil?
-    remove_from_indices(key) if storage.key?(key)
+    remove_from_indices(key)
     add_to_storage(key, descriptor, value)
+    self
   end
 
   def each
-    storage.each do |key, data|
-      yield key, data[:descriptor], data[:value]
+    storage.each do |key, record|
+      yield key, record.descriptor, record.value
     end
   end
 
   private
 
   def add_to_storage(key, descriptor, value)
-    storage[key] = { descriptor: descriptor, value: value }
-    descriptor_index[descriptor] = (descriptor_index[descriptor] || []) << key
-    value_index[value] = (value_index[value] || []) << key
+    descriptor_keys = (descriptor_index[descriptor] ||= [])
+    value_keys = (value_index[value] ||= [])
+    storage[key] = Record.new(descriptor, value, descriptor_keys, value_keys)
+    descriptor_keys << key
+    value_keys << key
   end
 
   def remove_from_indices(key)
-    return unless storage.key?(key)
+    record = storage[key]
+    return unless record
 
-    data = storage[key]
-    descriptor = data[:descriptor]
-    value = data[:value]
+    remove_from_index(descriptor_index, record.descriptor, record.descriptor_keys, key)
+    remove_from_index(value_index, record.value, record.value_keys, key)
+  end
 
-    descriptor_index[descriptor]&.delete(key)
-    descriptor_index.delete(descriptor) if descriptor_index[descriptor]&.empty?
-
-    value_index[value]&.delete(key)
-    value_index.delete(value) if value_index[value]&.empty?
+  def remove_from_index(index, indexed, keys, key)
+    if keys.size > 1
+      keys.delete(key)
+    elsif index[indexed].equal?(keys)
+      index.delete(indexed)
+    else
+      # The indexed object was mutated and no longer hashes to its own entry
+      index.delete_if { |_, entry| entry.equal?(keys) }
+    end
   end
 
   def key_exists?(key)
     storage.key?(key)
   end
 
-  def descriptor_exists?(descriptor)
-    descriptor_index.key?(descriptor)
-  end
+  # Returns the index's own array when matching a descriptor or value, so
+  # callers must not expose it.
+  def matching_keys(interest)
+    return [interest] if key_exists?(interest)
 
-  def value_exists?(value)
-    value_index.key?(value)
-  end
-
-  def with_interest(interest)
-    if key_exists?(interest)
-      data = storage[interest]
-      [[interest, data[:descriptor], data[:value]]]
-    elsif descriptor_exists?(interest)
-      descriptor_index[interest].map do |key|
-        data = storage[key]
-        [key, data[:descriptor], data[:value]]
-      end
-    elsif value_exists?(interest)
-      value_index[interest].map do |key|
-        data = storage[key]
-        [key, data[:descriptor], data[:value]]
-      end
-    else
-      raise ItemNotPresent.new
-    end
+    descriptor_index[interest] || value_index[interest] || raise(ItemNotPresent.new)
   end
 end
